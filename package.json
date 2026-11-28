@@ -15,11 +15,11 @@
 		"url": "git+https://github.com/joecarl/amule-ec-client.git"
 	},
 	"devDependencies": {
-		"@types/node": "^26.1.1",
-		"tsdown": "^0.22.13",
-		"tsx": "^4.23.1",
-		"typescript": "^6.0.3",
-		"vitest": "^4.1.10"
+		"@types/node": "^26.6.11",
+		"tsdown": "^0.23.7",
+		"tsx": "^4.23.15",
+		"typescript": "^7.0.2",
+		"vitest": "^5.1.2"
 	},
 	"bugs": {
 		"url": "https://github.com/joecarl/amule-ec-client/issues"
