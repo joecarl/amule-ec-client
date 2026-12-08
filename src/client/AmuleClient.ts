@@ -123,12 +123,15 @@ export class AmuleClient {
 
 	/**
 	 * Start an asynchronous search
+	 *
+	 * @throws ServerException if the daemon does not start the search, with its reason
+	 * (e.g. the network the search type needs is not connected).
 	 */
 	async searchAsync(query: string, searchType?: SearchType, filters?: SearchFilters): Promise<string> {
 		const { SearchRequest } = await import('../request/SearchRequest');
 
-		const request = new SearchRequest(query, searchType, filters);
-		await this.connection.sendRequest(request);
+		// A started search is answered with EC_OP_STRINGS, a refused one with EC_OP_FAILED
+		await this.sendCommand(new SearchRequest(query, searchType, filters));
 
 		return query;
 	}
@@ -195,6 +198,9 @@ export class AmuleClient {
 
 	/**
 	 * Download a file from search results
+	 *
+	 * The daemon gives no feedback here: it answers the same whether or not the hash
+	 * is among the current search results, so check the download queue when it matters.
 	 */
 	async downloadSearchResult(hash: Buffer): Promise<void> {
 		const { DownloadFileRequest } = await import('../request/DownloadFileRequest');
@@ -205,12 +211,14 @@ export class AmuleClient {
 
 	/**
 	 * Download from an ed2k link
+	 *
+	 * @throws ServerException ("Invalid link or already on list.") if the daemon does not
+	 * add it.
 	 */
 	async downloadEd2kLink(link: string): Promise<void> {
 		const { AddLinkRequest } = await import('../request/AddLinkRequest');
 
-		const request = new AddLinkRequest(link);
-		await this.connection.sendRequest(request);
+		await this.sendCommand(new AddLinkRequest(link));
 	}
 
 	/**
@@ -287,9 +295,10 @@ export class AmuleClient {
 	}
 
 	/**
-	 * Send a command-style request (one answered with EC_OP_NOOP) and surface a
-	 * daemon rejection: an EC_OP_FAILED response carries the reason in an
-	 * EC_TAG_STRING tag, which becomes the ServerException message.
+	 * Send a command-style request (one answered with anything but EC_OP_FAILED,
+	 * usually EC_OP_NOOP) and surface a daemon rejection: an EC_OP_FAILED response
+	 * carries the reason in an EC_TAG_STRING tag, which becomes the ServerException
+	 * message.
 	 */
 	private async sendCommand(request: Request): Promise<void> {
 		const packet = await this.connection.sendRequest(request);
@@ -372,33 +381,61 @@ export class AmuleClient {
 	}
 
 	/**
+	 * Send a category create/update request and surface a daemon refusal.
+	 *
+	 * The daemon answers EC_OP_NOOP on success and EC_OP_FAILED in two different situations:
+	 * - with an EC_TAG_CATEGORY_PATH tag: the category was created/updated, but its folder could
+	 *   not be used and the daemon kept the path carried by that tag. The request did apply, so
+	 *   this is not reported as an error.
+	 * - without it (aMule 3.2.0+): the request was refused and nothing changed, e.g. the folder
+	 *   is outside the allowed remote directories (allowed-remote-dirs.dat) or the category does
+	 *   not exist. The reason comes in an EC_TAG_STRING tag, which becomes the ServerException
+	 *   message.
+	 */
+	private async sendCategoryCommand(request: Request): Promise<void> {
+		const packet = await this.connection.sendRequest(request);
+
+		if (packet.opCode === ECOpCode.EC_OP_FAILED && !findTag(packet.tags, ECTagName.EC_TAG_CATEGORY_PATH)) {
+			const reason = findTag(packet.tags, ECTagName.EC_TAG_STRING)?.getValue();
+			throw new ServerException(typeof reason === 'string' ? reason : 'Request failed');
+		}
+	}
+
+	/**
 	 * Create a category
+	 *
+	 * @throws ServerException if the daemon refuses the request, e.g. (aMule 3.2.0+) the
+	 * category folder is outside its allowed remote directories. Nothing is created then.
 	 */
 	async createCategory(category: AmuleCategory): Promise<void> {
 		const { CreateCategoryRequest } = await import('../request/CreateCategoryRequest');
 
-		const request = new CreateCategoryRequest(category);
-		await this.connection.sendRequest(request);
+		await this.sendCategoryCommand(new CreateCategoryRequest(category));
 	}
 
 	/**
 	 * Update a category
+	 *
+	 * @throws ServerException if the daemon refuses the request, e.g. (aMule 3.2.0+) the
+	 * category does not exist or its new folder is outside the allowed remote directories.
+	 * The category is left unchanged then.
 	 */
 	async updateCategory(id: number, category: AmuleCategory): Promise<void> {
 		const { UpdateCategoryRequest } = await import('../request/UpdateCategoryRequest');
 
-		const request = new UpdateCategoryRequest(id, category);
-		await this.connection.sendRequest(request);
+		await this.sendCategoryCommand(new UpdateCategoryRequest(id, category));
 	}
 
 	/**
 	 * Delete a category
+	 *
+	 * @throws ServerException (aMule 3.2.0+) if the category does not exist or is the
+	 * default one (id 0). Older daemons ignore such a request without reporting it.
 	 */
 	async deleteCategory(id: number): Promise<void> {
 		const { DeleteCategoryRequest } = await import('../request/DeleteCategoryRequest');
 
-		const request = new DeleteCategoryRequest(id);
-		await this.connection.sendRequest(request);
+		await this.sendCommand(new DeleteCategoryRequest(id));
 	}
 
 	/**
@@ -415,22 +452,27 @@ export class AmuleClient {
 
 	/**
 	 * Set file category
+	 *
+	 * @throws ServerException if no download has that hash or (aMule 3.2.0+) the category
+	 * does not exist.
 	 */
 	async setFileCategory(hash: Buffer, categoryId: number): Promise<void> {
 		const { SetFileCategoryRequest } = await import('../request/SetFileCategoryRequest');
 
-		const request = new SetFileCategoryRequest(hash, categoryId);
-		await this.connection.sendRequest(request);
+		await this.sendCommand(new SetFileCategoryRequest(hash, categoryId));
 	}
 
 	/**
 	 * Send a download command (PAUSE, RESUME, STOP, DELETE, etc.)
+	 *
+	 * @throws ServerException if the daemon rejects the command: no download has that
+	 * hash or, for DELETE on aMule 3.2.0+, the download is finished or being hashed.
+	 * This applies to pauseDownload, resumeDownload, stopDownload and deleteDownload too.
 	 */
 	async sendDownloadCommand(hash: Buffer, command: DownloadCommand): Promise<void> {
 		const { DownloadCommandRequest } = await import('../request/DownloadCommandRequest');
 
-		const request = new DownloadCommandRequest(hash, command);
-		await this.connection.sendRequest(request);
+		await this.sendCommand(new DownloadCommandRequest(hash, command));
 	}
 
 	/**
@@ -477,6 +519,8 @@ export class AmuleClient {
 
 	/**
 	 * Set upload priority for a shared file.
+	 *
+	 * The daemon gives no feedback here: an unknown hash is skipped silently.
 	 */
 	async setSharedFilePriority(hash: Buffer, priority: number): Promise<void> {
 		const { SharedFilePriorityRequest } = await import('../request/SharedFilePriorityRequest');
@@ -490,12 +534,13 @@ export class AmuleClient {
 	 *
 	 * Like the other partfile commands, the daemon answers EC_OP_NOOP even when it
 	 * could not apply the change; EC_OP_FAILED is only returned for an unknown hash.
+	 *
+	 * @throws ServerException if no download has that hash.
 	 */
 	async setFilePriority(hash: Buffer, priority: FilePriority): Promise<void> {
 		const { PartFilePriorityRequest } = await import('../request/PartFilePriorityRequest');
 
-		const request = new PartFilePriorityRequest(hash, priority);
-		await this.connection.sendRequest(request);
+		await this.sendCommand(new PartFilePriorityRequest(hash, priority));
 	}
 
 	/**
@@ -514,6 +559,11 @@ export class AmuleClient {
 
 	/**
 	 * Set daemon preferences. Only sections present in the input object are sent.
+	 *
+	 * @throws ServerException if the daemon reports a problem, with its reason. Unlike
+	 * the other commands, this does not mean nothing changed: the daemon applies what it
+	 * can and reports the rest (e.g. new ports it could not bind are reverted while the
+	 * other values are kept), so read the preferences back to see the outcome.
 	 */
 	async setPreferences(preferences: Partial<AmulePreferences>): Promise<void> {
 		if (!preferences.general && !preferences.connection && !preferences.servers && !preferences.security) {
@@ -522,7 +572,6 @@ export class AmuleClient {
 
 		const { SetPreferencesRequest } = await import('../request/SetPreferencesRequest');
 
-		const request = new SetPreferencesRequest(preferences);
-		await this.connection.sendRequest(request);
+		await this.sendCommand(new SetPreferencesRequest(preferences));
 	}
 }

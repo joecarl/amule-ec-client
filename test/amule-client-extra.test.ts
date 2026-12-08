@@ -5,7 +5,7 @@ import { Flags } from '../src/ec/packet/Flags';
 import { Packet } from '../src/ec/packet/Packet';
 import { CustomTag, DoubleTag, Hash16Tag, Ipv4Tag, StringTag, UByteTag, UIntTag, findNumericTag } from '../src/ec/tag/Tag';
 import { ServerListResponseParser } from '../src/response/ServerListResponse';
-import { ServerPriority } from '../src/model';
+import { DownloadCommand, FilePriority, ServerPriority } from '../src/model';
 import { ServerException } from '../src/exceptions';
 import { PacketWriter } from '../src/ec/packet/PacketWriter';
 import { PacketParser } from '../src/ec/packet/PacketParser';
@@ -498,6 +498,93 @@ describe('EC double tags', () => {
 		const queue = await client.getDownloadQueueWithSources();
 		expect(queue[0].sources?.[0].downSpeed).toBe(Math.round(350.25 * 1024));
 		expect(queue[0].sources?.[0].upSpeed).toBe(2048);
+	});
+});
+
+describe('category management', () => {
+	const category = { id: 0, name: 'Movies', path: '/downloads/movies', comment: '', color: 0, priority: 0 };
+
+	it('createCategory and updateCategory resolve on EC_OP_NOOP', async () => {
+		const { client, sendRequest } = createClientWithPacket(new Packet(ECOpCode.EC_OP_NOOP, Flags.useUtf8Numbers(), []));
+
+		await expect(client.createCategory(category)).resolves.toBeUndefined();
+		await expect(client.updateCategory(3, category)).resolves.toBeUndefined();
+
+		expect(sendRequest.mock.calls[0][0].buildPacket().opCode).toBe(ECOpCode.EC_OP_CREATE_CATEGORY);
+		const update = sendRequest.mock.calls[1][0].buildPacket();
+		expect(update.opCode).toBe(ECOpCode.EC_OP_UPDATE_CATEGORY);
+		expect(findNumericTag(update.tags, ECTagName.EC_TAG_CATEGORY)?.getInt()).toBe(3);
+	});
+
+	it('surfaces a refused category folder (aMule 3.2.0+) as ServerException with the daemon reason', async () => {
+		// EC_OP_FAILED without EC_TAG_CATEGORY_PATH: nothing was applied
+		const refused = new Packet(ECOpCode.EC_OP_FAILED, Flags.useUtf8Numbers(), [
+			new UIntTag(ECTagName.EC_TAG_CATEGORY, 3),
+			new StringTag(ECTagName.EC_TAG_STRING, 'The category folder is outside the allowed remote directories.'),
+		]);
+		const { client } = createClientWithPacket(refused);
+
+		for (const call of [() => client.createCategory(category), () => client.updateCategory(3, category)]) {
+			const rejection = await call().catch((error) => error);
+			expect(rejection).toBeInstanceOf(ServerException);
+			expect(rejection.message).toBe('The category folder is outside the allowed remote directories.');
+		}
+	});
+
+	it('does not throw when the daemon applied the request but kept another folder', async () => {
+		// EC_OP_FAILED with EC_TAG_CATEGORY_PATH: the category exists, only its folder was not taken
+		const pathKept = new Packet(ECOpCode.EC_OP_FAILED, Flags.useUtf8Numbers(), [
+			new UIntTag(ECTagName.EC_TAG_CATEGORY, 3),
+			new StringTag(ECTagName.EC_TAG_CATEGORY_PATH, '/downloads/incoming'),
+		]);
+		const { client } = createClientWithPacket(pathKept);
+
+		await expect(client.createCategory(category)).resolves.toBeUndefined();
+		await expect(client.updateCategory(3, category)).resolves.toBeUndefined();
+	});
+});
+
+describe('daemon rejections (EC_OP_FAILED)', () => {
+	const hash = Buffer.alloc(16, 0xab);
+	const failedWith = (reason: string) => new Packet(ECOpCode.EC_OP_FAILED, Flags.useUtf8Numbers(), [new StringTag(ECTagName.EC_TAG_STRING, reason)]);
+
+	const commands: [string, (client: AmuleClient) => Promise<unknown>][] = [
+		['searchAsync', (c) => c.searchAsync('ubuntu')],
+		['downloadEd2kLink', (c) => c.downloadEd2kLink('ed2k://|file|a.iso|1|0123456789abcdef0123456789abcdef|/')],
+		['sendDownloadCommand', (c) => c.sendDownloadCommand(hash, DownloadCommand.PAUSE)],
+		['pauseDownload', (c) => c.pauseDownload(hash)],
+		['resumeDownload', (c) => c.resumeDownload(hash)],
+		['stopDownload', (c) => c.stopDownload(hash)],
+		['deleteDownload', (c) => c.deleteDownload(hash)],
+		['setFilePriority', (c) => c.setFilePriority(hash, FilePriority.HIGH)],
+		['setFileCategory', (c) => c.setFileCategory(hash, 7)],
+		['deleteCategory', (c) => c.deleteCategory(7)],
+		['setPreferences', (c) => c.setPreferences({ general: { userNick: 'tester', checkNewVersion: false } })],
+	];
+
+	it.each(commands)('%s throws a ServerException with the daemon reason', async (_name, call) => {
+		const { client, sendRequest } = createClientWithPacket(failedWith('daemon says no'));
+
+		const rejection: any = await call(client).catch((error) => error);
+
+		expect(sendRequest).toHaveBeenCalledTimes(1);
+		expect(rejection).toBeInstanceOf(ServerException);
+		expect(rejection.message).toBe('daemon says no');
+	});
+
+	it.each(commands)('%s resolves on EC_OP_NOOP', async (_name, call) => {
+		const { client } = createClientWithPacket(new Packet(ECOpCode.EC_OP_NOOP, Flags.useUtf8Numbers(), []));
+
+		await expect(call(client)).resolves.not.toThrow();
+	});
+
+	it('searchAsync resolves with the query when the search starts (EC_OP_STRINGS)', async () => {
+		const started = new Packet(ECOpCode.EC_OP_STRINGS, Flags.useUtf8Numbers(), [
+			new StringTag(ECTagName.EC_TAG_STRING, 'Search in progress. Refetch results in a moment!'),
+		]);
+		const { client } = createClientWithPacket(started);
+
+		await expect(client.searchAsync('ubuntu')).resolves.toBe('ubuntu');
 	});
 });
 
